@@ -1,0 +1,521 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EyeScore — Multi-Camera De-Risk Spike</title>
+  <!--
+    Stage 0 de-risk spike (NOT part of the app; a throwaway diagnostic).
+    Purpose: confirm the RGB webcam + two GC0308 IR cameras can stream
+    SIMULTANEOUSLY in the browser, and report the ACTUAL resolution / fps /
+    format each one negotiates so we can pick the IR config (YUYV vs MJPEG,
+    fps, resolution, USB controller layout) before writing any capture code.
+
+    Everything is local; no network. Open via serve.ps1:
+      http://localhost:8080/dev/camera-spike.html  (Chrome or Edge)
+  -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'self';" />
+  <style>
+    :root { color-scheme: dark; }
+    body { font: 14px/1.5 system-ui, sans-serif; margin: 0; padding: 20px; background:#15172b; color:#e9eaf3; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    p.sub { color:#a3a6c2; margin: 0 0 16px; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:14px; }
+    button { background:#7c5cff; color:#fff; border:0; border-radius:8px; padding:9px 14px; font:inherit; cursor:pointer; }
+    button.ghost { background:#262a47; }
+    button:disabled { opacity:.5; cursor:default; }
+    label { color:#c8cae6; }
+    select { background:#262a47; color:#e9eaf3; border:1px solid #3a3f63; border-radius:6px; padding:6px 8px; font:inherit; }
+    .cams { display:flex; gap:16px; flex-wrap:wrap; }
+    .cam { background:#1c1f38; border:1px solid #2c3052; border-radius:10px; padding:10px; width:340px; }
+    .cam h3 { margin:0 0 6px; font-size:14px; }
+    /* contain (NOT cover): show the TRUE field of view. cover would crop a non-4:3
+       stream to fill the box, faking a "zoomed in" look and hiding sensor-mode/FOV changes. */
+    .cam video { width:320px; height:240px; background:#000; border-radius:6px; object-fit:contain; }
+    .stat { font:12px/1.45 ui-monospace, Consolas, monospace; color:#b9bce0; white-space:pre-wrap; margin-top:6px; }
+    .fps { font-weight:700; color:#7bed9f; }
+    .err { color:#ff6b81; }
+    #log { background:#0f1124; border:1px solid #2c3052; border-radius:8px; padding:10px; font:12px/1.45 ui-monospace, Consolas, monospace; color:#9fa3c9; height:180px; overflow:auto; white-space:pre-wrap; margin-top:14px; }
+    code { background:#262a47; padding:1px 5px; border-radius:4px; }
+    .pill { display:inline-block; background:#262a47; border-radius:999px; padding:2px 9px; font-size:12px; color:#c8cae6; }
+    .controls { margin-top:8px; border-top:1px solid #2c3052; padding-top:8px; }
+    .controls h4 { margin:0 0 6px; font-size:12px; color:#c8cae6; }
+    .ctl-row { display:flex; align-items:center; gap:8px; margin:4px 0; font-size:12px; }
+    .ctl-row label { width:118px; color:#c8cae6; }
+    .ctl-row input[type=range] { flex:1; }
+    .ctl-row select { flex:1; background:#262a47; color:#e9eaf3; border:1px solid #3a3f63; border-radius:6px; }
+    .ctl-val { width:58px; text-align:right; color:#7bed9f; font-variant-numeric:tabular-nums; }
+    .ctl-row label.ctl-err { color:#ff6b81; }
+    .ctl-none { color:#9fa3c9; font-size:12px; }
+    .flip-btn { flex:1; padding:6px 8px; border-radius:6px; font:inherit; font-size:12px; cursor:pointer; background:#262a47; color:#e9eaf3; border:1px solid #3a3f63; }
+    .flip-btn.on { background:#7c5cff; border-color:#7c5cff; color:#fff; }
+  </style>
+</head>
+<body>
+  <h1>👁️ Multi-Camera De-Risk Spike</h1>
+  <p class="sub">Confirms the RGB webcam + two GC0308 IR cameras can stream <b>at the same time</b>, reports the <b>real</b> resolution / fps each negotiates (read "measured fps" after ~10&nbsp;s), and gives each camera <b>every control it exposes to the browser</b> — resolution presets, aspect/FOV, fps, and all tunable exposure / gain / focus / zoom / etc. within the camera's limits, plus a raw capabilities dump. Diagnostic + tuning tool; not part of the app.</p>
+
+  <div class="row">
+    <button id="grant">1 · Grant / re-scan cameras</button>
+    <span id="count" class="pill">no cameras listed yet</span>
+  </div>
+
+  <div class="row">
+    <label>Default frame rate
+      <select id="fps">
+        <option value="">unconstrained</option>
+        <option value="30" selected>ideal 30</option>
+        <option value="15">ideal 15 (half bandwidth)</option>
+        <option value="10">ideal 10</option>
+      </select>
+    </label>
+    <button id="openAll" disabled>2 · Open ALL cameras (sliders per camera below)</button>
+    <button id="stopAll" class="ghost" disabled>Stop all</button>
+    <span id="bwtotal" class="pill">total: —</span>
+  </div>
+
+  <div id="cams" class="cams"></div>
+
+  <div id="log"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const logEl = $('log');
+function log(msg, cls) {
+  const t = new Date().toLocaleTimeString();
+  logEl.innerHTML += `<div${cls ? ` class="${cls}"` : ''}>[${t}] ${msg}</div>`;
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+let devices = [];
+const active = []; // { deviceId, stream, video, fpsTimer, statEl }
+
+// Uncompressed YUYV bandwidth estimate (worst case; MJPEG cameras use far less).
+function bwMbps(w, h, fps) { return (w * h * 2 * fps * 8) / 1e6; }
+
+// Friendly aspect name from height/width (so a silent 4:3 -> 16:9 sensor-mode switch,
+// i.e. an FOV/crop change, is visible in the readout).
+function ratioName(asp) {
+  const r = asp ? 1 / asp : 0; // width / height
+  if (Math.abs(r - 4 / 3) < 0.03) return '4:3';
+  if (Math.abs(r - 16 / 9) < 0.03) return '16:9';
+  if (Math.abs(r - 3 / 2) < 0.03) return '3:2';
+  if (Math.abs(r - 1) < 0.03) return '1:1';
+  return `${r.toFixed(2)}:1`;
+}
+
+function recomputeBandwidth() {
+  let total = 0;
+  for (const e of active) if (e.negW) total += bwMbps(e.negW, e.negH, e.negFps || 30);
+  const el = $('bwtotal');
+  if (el) el.textContent = `total ~${total.toFixed(0)} Mbps uncompressed · USB 2.0 budget ~300`;
+}
+
+function mkSliderRow(labelText, slider, valEl) {
+  const r = document.createElement('div'); r.className = 'ctl-row';
+  const l = document.createElement('label'); l.textContent = labelText;
+  r.append(l, slider, valEl);
+  return r;
+}
+
+// Build per-camera WIDTH + FPS sliders from the camera's ACTUAL capabilities
+// (getCapabilities) once we have them, so you can dial in any supported resolution
+// and split the USB bandwidth across all three cameras. Re-opens on change (debounced).
+function buildResSliders(entry, caps) {
+  if (entry.slidersBuilt) return;
+  entry.slidersBuilt = true;
+  const wc = caps.width || { min: 160, max: 1280, step: 16 };
+  const hc = caps.height || { min: 120, max: 720, step: 16 };
+  const fc = caps.frameRate || { min: 5, max: 30, step: 1 };
+  // The sensor's native aspect (height/width), from the first negotiation. Requesting a
+  // DIFFERENT aspect makes the camera crop to another mode = a real FOV change.
+  entry.nativeAspect = (entry.negW && entry.negH) ? entry.negH / entry.negW : (hc.max && wc.max ? hc.max / wc.max : 0.75);
+
+  const capsLine = document.createElement('div'); capsLine.className = 'stat';
+  capsLine.textContent = `caps: width ${wc.min}–${wc.max}, height ${hc.min}–${hc.max}, fps ${fc.min}–${fc.max}`;
+
+  // Aspect LOCK — the fix for "sometimes wide / sometimes close". Height is derived from
+  // the chosen aspect so a resolution change stays in ONE sensor mode. Default = native
+  // (widest true FOV / most eye coverage); 16:9 deliberately crops the FOV.
+  const aspSel = document.createElement('select');
+  for (const [name, val] of [['native (widest FOV)', 'native'], ['4:3', String(3 / 4)], ['16:9 (crops FOV)', String(9 / 16)], ['3:2', String(2 / 3)], ['1:1', '1']]) {
+    const o = document.createElement('option'); o.textContent = name; o.value = val; aspSel.append(o);
+  }
+  aspSel.value = 'native';
+
+  const wSlider = document.createElement('input'); wSlider.type = 'range';
+  wSlider.min = wc.min; wSlider.max = wc.max; wSlider.step = wc.step || 16;
+  wSlider.value = Math.min(wc.max, Math.max(wc.min, entry.negW || entry.reqW || wc.max));
+  const wVal = document.createElement('span'); wVal.className = 'ctl-val';
+
+  const fSlider = document.createElement('input'); fSlider.type = 'range';
+  fSlider.min = fc.min; fSlider.max = fc.max; fSlider.step = fc.step || 1;
+  fSlider.value = Math.min(fc.max, Math.max(fc.min, entry.negFps || entry.reqFps || fc.max));
+  const fVal = document.createElement('span'); fVal.className = 'ctl-val';
+
+  const refresh = () => {
+    // Snap width to a multiple of 16 + even height so we request NATIVE-ish modes (320×240,
+    // 640×480…) instead of odd sizes like 321×181 that force the camera into a weird sensor
+    // mode / larger USB reservation. The preset buttons below give exact common resolutions.
+    const w = Math.max(wc.min, Math.round(Number(wSlider.value) / 16) * 16);
+    const asp = aspSel.value === 'native' ? (entry.nativeAspect || 0.75) : Number(aspSel.value);
+    const h = Math.round(w * asp / 2) * 2;
+    entry.reqW = w; entry.reqH = h; entry.reqFps = Number(fSlider.value); entry.reqAspect = asp;
+    wVal.textContent = `${w}×${h}`;
+    fVal.textContent = `${fSlider.value}fps · ~${bwMbps(w, h, Number(fSlider.value)).toFixed(0)}Mb`;
+  };
+  const onChange = () => { refresh(); clearTimeout(entry._deb); entry._deb = setTimeout(() => openCamStream(entry), 250); };
+  wSlider.oninput = onChange; fSlider.oninput = onChange; aspSel.onchange = onChange;
+  refresh();
+
+  // One-click resolution presets (native aspect). This is the FOV test: on a GC0308, compare
+  // 320×240 vs 640×480 — if the eye stays the same size but sharper it's binning (same FOV, more
+  // detail); if MORE of the face appears around it the sensor was cropping and higher res = wider view.
+  const presetRow = document.createElement('div'); presetRow.className = 'ctl-row';
+  const presetLbl = document.createElement('label'); presetLbl.textContent = 'presets'; presetRow.append(presetLbl);
+  for (const w of [...new Set([320, 640, wc.max])]) {
+    if (w < wc.min || w > wc.max) continue;
+    const b = document.createElement('button'); b.className = 'flip-btn';
+    b.textContent = `${w}×${Math.round(w * (entry.nativeAspect || 0.75))}`;
+    b.onclick = () => { aspSel.value = 'native'; wSlider.value = w; onChange(); };
+    presetRow.append(b);
+  }
+
+  entry.ctlWrap.replaceChildren(capsLine, presetRow, mkSliderRow('aspect', aspSel, document.createElement('span')), mkSliderRow('width', wSlider, wVal), mkSliderRow('fps', fSlider, fVal));
+}
+
+// Open (or re-open) ONE camera into its existing card at the card's chosen res/fps.
+// Re-opening replaces only that camera's stream — the others keep running — so you
+// can bump one IR cam to 640×480 and watch whether all cameras still sustain.
+async function openCamStream(entry) {
+  // Generation token: any newer open of THIS entry (a slider re-drag) or a stopAll bumps entry.openSeq.
+  // getUserMedia can take seconds on a saturated UVC bus (or fail then revert), so a second call can
+  // start while this one is still awaiting. Without this guard the loser's stream + fps timer get
+  // orphaned — a camera whose LED stays on that no Stop All can reach. We check the token after every
+  // await and, if superseded, stop the stream we just acquired and bail.
+  const myGen = (entry.openSeq = (entry.openSeq || 0) + 1);
+  clearInterval(entry.fpsTimer);
+  if (entry.stream) entry.stream.getTracks().forEach((t) => t.stop());
+  entry.stream = null;
+  const oldCtl = entry.card.querySelector('.controls'); if (oldCtl) oldCtl.remove();
+  const v = { deviceId: { exact: entry.deviceId } };
+  if (entry.reqW) { v.width = { ideal: entry.reqW }; v.height = { ideal: entry.reqH }; }
+  if (entry.reqFps) v.frameRate = { ideal: entry.reqFps };
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: v, audio: false });
+    if (entry.openSeq !== myGen) { stream.getTracks().forEach((t) => t.stop()); return; } // superseded — don't leak it
+    entry.stream = stream;
+    entry.video.srcObject = stream;
+    const track = stream.getVideoTracks()[0];
+    const s = track.getSettings();
+    let caps = {}; try { caps = track.getCapabilities ? track.getCapabilities() : {}; } catch (_) {}
+    entry.negW = s.width || entry.negW; entry.negH = s.height || entry.negH; entry.negFps = s.frameRate || entry.negFps;
+    const mb = bwMbps(s.width || 0, s.height || 0, s.frameRate || 0);
+    const negAsp = (s.width && s.height) ? s.height / s.width : 0;
+    // The camera gave a different size than requested -> it snapped to another sensor
+    // mode and its crop / FOV changed. Show it instead of hiding it behind object-fit.
+    const snapped = entry.reqW && (Math.abs((s.width || 0) - entry.reqW) > 8 || Math.abs((s.height || 0) - entry.reqH) > 8);
+    entry.statEl.innerHTML =
+      `negotiated: <b>${s.width || '?'}×${s.height || '?'}</b>${negAsp ? ` (${ratioName(negAsp)})` : ''} @ ideal ${s.frameRate || '?'} fps · ~${mb.toFixed(0)} Mbps\n` +
+      (snapped ? `<span class="err">⚠ snapped from your ${entry.reqW}×${entry.reqH} request — sensor crop / FOV changed</span>\n` : '') +
+      `measured fps: <span class="fps">measuring…</span>`;
+    entry.last = -1; entry.frames = 0; entry.t0 = performance.now();
+    entry.fpsTimer = setInterval(() => {
+      if (entry.video.currentTime !== entry.last) { entry.last = entry.video.currentTime; entry.frames++; }
+      const secs = (performance.now() - entry.t0) / 1000;
+      if (secs > 0.5) {
+        const fps = (entry.frames / secs).toFixed(1);
+        const span = entry.statEl.querySelector('.fps');
+        if (span) span.textContent = `${fps} fps (over ${secs.toFixed(0)}s)`;
+      }
+    }, 100);
+    entry.lastGoodW = s.width || entry.reqW; entry.lastGoodH = s.height || entry.reqH; entry.lastGoodFps = s.frameRate || entry.reqFps; entry._reverting = false;
+    log(`  ${entry.label} → ${s.width}×${s.height} @${s.frameRate}fps (~${mb.toFixed(0)}Mbps)`);
+    buildResSliders(entry, caps); // build the capability-based sliders once we know the real ranges
+    recomputeBandwidth();
+    buildControls(entry.card, track);
+  } catch (e) {
+    entry.statEl.innerHTML = `<span class="err">FAILED: ${e.name} — ${e.message}</span>`;
+    log(`  ${entry.label} FAILED: ${e.name} — ${e.message}`, 'err');
+    if (e.name === 'NotReadableError' || e.name === 'OverconstrainedError') {
+      log(`     ↳ USB-controller bandwidth/reservation wall — two same-model cams on one controller can't BOTH hold a bigger mode. Keep both at 320×240, or move one to a separate USB controller.`, 'err');
+    }
+    recomputeBandwidth();
+    // A failed change already stopped the old stream, which would leave the camera DEAD. Revert
+    // ONCE to the last mode that worked so the camera comes back. (On a saturated bus the OTHER
+    // camera may now hold the reservation; if the revert also fails we surface it rather than loop.)
+    if (entry.openSeq === myGen && !entry._reverting && entry.lastGoodW && (entry.reqW !== entry.lastGoodW || entry.reqH !== entry.lastGoodH || entry.reqFps !== entry.lastGoodFps)) {
+      entry._reverting = true;
+      entry.reqW = entry.lastGoodW; entry.reqH = entry.lastGoodH; entry.reqFps = entry.lastGoodFps;
+      log(`     ↳ reverting ${entry.label} to last-working ${entry.reqW}×${entry.reqH}@${entry.reqFps}fps…`);
+      await openCamStream(entry);
+    }
+    entry._reverting = false;
+  }
+}
+
+$('grant').addEventListener('click', () => scanCameras({ grant: true }));
+
+let _scanning = false;     // re-entrancy guard — only one scan runs at a time
+let _rescanPending = false; // a devicechange that arrived mid-scan → run one more scan afterward (don't drop it)
+let _rescanTimer = null;   // debounce for bursty devicechange events
+
+// enumerateDevices() returns EVERY camera the OS exposes, across ALL USB controllers — a web page
+// cannot (and need not) "scan controllers" itself. The only two shortfalls are a missing permission
+// grant (labels hidden) or a stale list after a camera was moved/replugged (its deviceId changed).
+// IMPORTANT: only the Grant BUTTON runs the getUserMedia probe. A `devicechange` must re-enumerate
+// WITHOUT the probe (grant=false) — opening a camera can itself fire devicechange on Windows UVC, so
+// probing on every devicechange creates a getUserMedia loop, and that permission churn makes Chrome
+// hand back DUPLICATE enumerateDevices entries (which is what made several spike cards show the same
+// feed). Enumerating alone is idempotent and can't trigger the loop.
+async function scanCameras({ grant = false } = {}) {
+  if (_scanning) { _rescanPending = true; return; } // a change arrived mid-scan — re-run once when this one finishes
+  _scanning = true;
+  try {
+    if (grant) {
+      log('Scanning for cameras… (move/replug a camera and it re-enumerates on its own.)');
+      // A one-time grant unlocks labels. A failed probe (an IR cam in a bad state) must NOT block
+      // enumeration — it used to abort the whole list.
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        s.getTracks().forEach((t) => t.stop());
+      } catch (e) {
+        log(`(permission probe couldn't open a default camera: ${e.name} — enumerating anyway)`, 'err');
+      }
+    }
+    let all;
+    try { all = await navigator.mediaDevices.enumerateDevices(); }
+    catch (e) { log(`enumerateDevices failed: ${e.name} — ${e.message}`, 'err'); return; }
+
+    const rawVid = all.filter((d) => d.kind === 'videoinput');
+    // De-dup by deviceId: driver/permission churn can make enumerateDevices list the SAME physical
+    // camera more than once, and openAll builds one card per entry → duplicate cards all showing the
+    // same feed. Keep one entry per unique deviceId. Two REAL identical IR cams still differ by
+    // deviceId (verified in your export), so this never collapses the two IR cameras together.
+    const seen = new Set();
+    const uniq = rawVid.filter((d, i) => {
+      // Key on deviceId only. Before a grant, deviceId AND label are BOTH empty for every camera, so
+      // fall back to the index (never a shared literal like 'noid:') — otherwise all un-granted cameras
+      // would collapse to one entry. Real dedup happens post-grant when deviceIds are populated.
+      const key = d.deviceId || `noid:${i}`;
+      if (seen.has(key)) return false;
+      seen.add(key); return true;
+    });
+    // Skip SOFTWARE / VIRTUAL cameras (OBS Virtual Camera, etc.). They aren't real capture hardware:
+    // they MIRROR another source (so a card looks like a "duplicate feed"), and the host app (OBS…)
+    // also HOLDS the physical cameras, which is what makes real cams time out (AbortError). Matched by
+    // label, so this only takes effect once a grant has unlocked labels — pre-grant, all are kept.
+    const VIRTUAL_RE = /\b(obs|virtual|xsplit|manycam|snap\s*camera|streamlabs|nvidia\s*broadcast|splitcam|e2esoft|vcam)\b/i;
+    const virtual = uniq.filter((d) => d.label && VIRTUAL_RE.test(d.label));
+    devices = uniq.filter((d) => !(d.label && VIRTUAL_RE.test(d.label)));
+    const audioN = all.filter((d) => d.kind === 'audioinput').length;
+    if (rawVid.length !== uniq.length) {
+      log(`⚠️ collapsed ${rawVid.length} raw video entries → ${uniq.length} unique deviceIds (browser listed duplicates; opening one card each is what made feeds repeat).`, 'err');
+    }
+    if (virtual.length) {
+      log(`  skipped ${virtual.length} virtual/software camera(s): ${virtual.map((d) => d.label).join(', ')} — not real hardware. If one is holding your USB cams, close that app (e.g. quit OBS).`);
+    }
+    $('count').textContent = `${devices.length} camera(s) found`;
+    log(`Found ${devices.length} unique camera(s) (+${audioN} audio inputs), across all USB controllers:`);
+    devices.forEach((d, i) => log(`  [${i}] label="${d.label || '(label hidden — click Grant to unlock)'}"  deviceId=${(d.deviceId || '').slice(0, 12)}…  groupId=${(d.groupId || '').slice(0, 8)}…`));
+    if (devices.length < 3) {
+      log(`⚠️ Expected at least 3 (RGB + 2 IR); only ${devices.length} present. If a camera is missing: reload the page (F5); check Windows Device Manager (is the Sonix camera listed + healthy?); a camera held "in use" by another app needs that app closed or a replug.`, 'err');
+    }
+    $('openAll').disabled = devices.length === 0;
+  } finally {
+    _scanning = false;
+    if (_rescanPending) { _rescanPending = false; scanCameras({ grant: false }); } // pick up any change that arrived mid-scan
+  }
+}
+
+let openAllGen = 0; // re-entrancy token: a second Open All bumps this so the first click's async loop bails
+$('openAll').addEventListener('click', async () => {
+  const myRun = ++openAllGen;
+  await stopAll();
+  if (myRun !== openAllGen) return; // a newer Open All started during our stopAll — abandon this one
+  $('cams').innerHTML = '';
+  log(`Opening ${devices.length} camera(s) at 320×240 to start. Each card gets WIDTH + FPS sliders built from that camera's REAL capabilities — drag them to split the USB bandwidth across all cameras and watch the per-camera measured fps + the total ~Mbps.`);
+  const fps0 = Number($('fps').value) || 30;
+  for (let i = 0; i < devices.length; i++) {
+    if (myRun !== openAllGen) return; // superseded mid-loop (another Open All or a Stop All) — stop appending
+    const d = devices[i];
+    const label = `[${i}] ${d.label || 'Camera ' + i}`;
+    const card = document.createElement('div');
+    card.className = 'cam';
+    const title = document.createElement('h3');
+    title.textContent = label;
+    const idLine = document.createElement('div');
+    idLine.className = 'stat';
+    idLine.textContent = `id …${(d.deviceId || '').slice(-12) || '(none)'}  ·  group …${(d.groupId || '').slice(-8) || '(none)'}`;
+    const ctlWrap = document.createElement('div');
+    ctlWrap.className = 'res-ctl'; // NOT '.controls' — openCamStream removes that (exposure sliders)
+    const video = document.createElement('video');
+    video.autoplay = true; video.playsInline = true; video.muted = true;
+    const stat = document.createElement('div');
+    stat.className = 'stat';
+    card.append(title, idLine, ctlWrap, video, stat);
+    $('cams').append(card);
+    const entry = { deviceId: d.deviceId, label, card, video, statEl: stat, ctlWrap, reqW: 320, reqH: 240, reqFps: fps0, slidersBuilt: false, stream: null, fpsTimer: null, last: -1, frames: 0, t0: 0 };
+    active.push(entry);
+    await openCamStream(entry);
+  }
+  $('stopAll').disabled = active.length === 0;
+  log('Done. Drag each WIDTH slider up until a camera\'s measured fps drops or the total ~Mbps stops climbing — that\'s the split that fits your bus.');
+});
+
+async function stopAll() {
+  for (const e of active) {
+    e.openSeq = (e.openSeq || 0) + 1; // invalidate any in-flight openCamStream for this entry (its post-gUM guard will stop the stream)
+    clearTimeout(e._deb);             // cancel a pending debounced slider reopen so it can't revive a stopped camera
+    clearInterval(e.fpsTimer);
+    if (e.stream) e.stream.getTracks().forEach((t) => t.stop());
+    if (e.video) e.video.srcObject = null;
+  }
+  active.length = 0;
+  $('stopAll').disabled = true;
+}
+$('stopAll').addEventListener('click', () => { stopAll(); log('Stopped all streams.'); });
+
+// ---------------------------------------------------------------------------
+// Live camera controls — reduce "sensitivity" (exposure / gain / brightness).
+// Reads getCapabilities() and applies changes live via applyConstraints().
+// ---------------------------------------------------------------------------
+// PREFERRED display order — zoom/pan/tilt/focus first (the true FOV / "wide vs close" controls:
+// digital zoom + PTZ), then exposure/gain/image. ANY OTHER capability the camera reports that
+// isn't listed here is still rendered afterwards, so you get EVERY tunable control the driver
+// exposes — not a hand-picked subset. (GC0308 modules usually expose few of these; then FOV is
+// set by the lens + the aspect/resolution crop above, native aspect = widest coverage.)
+const CTL_ORDER = ['zoom', 'pan', 'tilt', 'focusMode', 'focusDistance', 'pointsOfInterest',
+  'exposureMode', 'exposureTime', 'exposureCompensation', 'iso', 'gain',
+  'brightness', 'contrast', 'saturation', 'sharpness',
+  'whiteBalanceMode', 'colorTemperature', 'torch', 'backgroundBlur'];
+// Capabilities handled elsewhere (the resolution/fps sliders) or that are identity/read-only —
+// never rendered as a control here.
+const CTL_SKIP = new Set(['deviceId', 'groupId', 'facingMode', 'width', 'height', 'aspectRatio', 'frameRate', 'resizeMode']);
+
+async function applyCtl(track, prop, value, labelEl, actualEl) {
+  try {
+    // exposureTime / colorTemperature need their *mode* set to manual first.
+    if (prop === 'exposureTime') { try { await track.applyConstraints({ advanced: [{ exposureMode: 'manual' }] }); } catch (_) {} }
+    if (prop === 'colorTemperature') { try { await track.applyConstraints({ advanced: [{ whiteBalanceMode: 'manual' }] }); } catch (_) {} }
+    await track.applyConstraints({ advanced: [{ [prop]: value }] });
+    if (labelEl) labelEl.classList.remove('ctl-err');
+  } catch (e) {
+    if (labelEl) labelEl.classList.add('ctl-err');
+    log(`applyConstraints ${prop}=${value} failed: ${e.name}`, 'err');
+  }
+  // Read back what the camera ACTUALLY accepted — it may clamp/snap to its own limits, so the
+  // slider value and the real setting can differ. This is how you see the true usable range.
+  if (actualEl) { try { const s = track.getSettings(); actualEl.textContent = s[prop] != null ? `→ ${s[prop]}` : ''; } catch (_) {} }
+}
+
+function buildControls(card, track, attempt = 0) {
+  let caps = {};
+  try { caps = track.getCapabilities ? track.getCapabilities() : {}; } catch (_) {}
+  const settings = track.getSettings ? track.getSettings() : {};
+  const tunable = Object.keys(caps).filter((k) => !CTL_SKIP.has(k));
+
+  // getCapabilities() often comes back EMPTY for a few hundred ms after getUserMedia on UVC
+  // drivers, so a hardcoded build would show "no controls" even when the camera has them. Retry
+  // a handful of times (only while this exact track is still live) before concluding there are none.
+  if (tunable.length === 0 && attempt < 6) {
+    setTimeout(() => {
+      if (track.readyState !== 'live') return; // stream was replaced/stopped — abandon this retry
+      const old = card.querySelector('.controls'); if (old) old.remove();
+      buildControls(card, track, attempt + 1);
+    }, 400);
+  }
+
+  const wrap = document.createElement('div');
+  wrap.className = 'controls';
+  wrap.innerHTML = '<h4>Camera controls — every adjustable capability this camera reports (within its limits)</h4>';
+
+  // Flip toggles (display-only here — flips the preview so you can check orientation.
+  // Set the REAL per-camera flips in the app: dashboard → 📷 IR cameras.)
+  const video = card.querySelector('video');
+  let flipH = false; let flipV = false;
+  const applyFlip = () => { if (video) video.style.transform = `scaleX(${flipH ? -1 : 1}) scaleY(${flipV ? -1 : 1})`; };
+  const flipRow = document.createElement('div'); flipRow.className = 'ctl-row';
+  const fH = document.createElement('button'); fH.className = 'flip-btn'; fH.textContent = '↔ Flip H';
+  const fV = document.createElement('button'); fV.className = 'flip-btn'; fV.textContent = '↕ Flip V';
+  fH.onclick = () => { flipH = !flipH; fH.classList.toggle('on', flipH); applyFlip(); };
+  fV.onclick = () => { flipV = !flipV; fV.classList.toggle('on', flipV); applyFlip(); };
+  // Reset the auto/continuous modes (where supported) — undo manual exposure/WB/focus tweaks.
+  const reset = document.createElement('button'); reset.className = 'flip-btn'; reset.textContent = '↺ Auto';
+  reset.onclick = async () => {
+    for (const m of [{ exposureMode: 'continuous' }, { whiteBalanceMode: 'continuous' }, { focusMode: 'continuous' }]) {
+      try { await track.applyConstraints({ advanced: [m] }); } catch (_) {}
+    }
+    log(`${card.querySelector('h3')?.textContent || 'camera'}: reset exposure/WB/focus to auto (re-open the camera to reset the rest).`);
+  };
+  flipRow.append(fH, fV, reset);
+  wrap.append(flipRow);
+
+  // Render EVERY tunable capability: preferred order first, then any others the camera reports.
+  const ordered = [...CTL_ORDER.filter((p) => tunable.includes(p)), ...tunable.filter((p) => !CTL_ORDER.includes(p))];
+  let any = false;
+  for (const p of ordered) {
+    const c = caps[p];
+    const row = document.createElement('div'); row.className = 'ctl-row';
+    const label = document.createElement('label'); label.textContent = p;
+    const actual = document.createElement('span'); actual.className = 'ctl-val';
+    actual.textContent = settings[p] != null && typeof settings[p] !== 'object' ? `→ ${settings[p]}` : '';
+    if (Array.isArray(c) && c.length && c.every((x) => typeof x === 'boolean')) {
+      // boolean capability reported as [true,false] (e.g. torch / IR illuminator) → checkbox
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!settings[p];
+      cb.onchange = () => applyCtl(track, p, cb.checked, label, actual);
+      row.append(label, cb, actual);
+    } else if (Array.isArray(c)) {
+      // string enum (e.g. exposureMode, whiteBalanceMode, focusMode) → select
+      const sel = document.createElement('select');
+      for (const opt of c) { const o = document.createElement('option'); o.value = o.textContent = opt; sel.append(o); }
+      if (settings[p] != null) sel.value = settings[p];
+      sel.onchange = () => applyCtl(track, p, sel.value, label, actual);
+      row.append(label, sel, actual);
+    } else if (c && typeof c === 'object' && 'min' in c && 'max' in c) {
+      // numeric range → slider. Fine step when the range is small so you don't skip values.
+      const inp = document.createElement('input'); inp.type = 'range';
+      inp.min = c.min; inp.max = c.max;
+      inp.step = c.step || ((c.max - c.min) <= 20 ? (c.max - c.min) / 100 || 0.01 : 1);
+      inp.value = settings[p] != null ? settings[p] : c.min;
+      const val = document.createElement('span'); val.className = 'ctl-val'; val.textContent = inp.value;
+      inp.oninput = () => { val.textContent = inp.value; applyCtl(track, p, Number(inp.value), label, actual); };
+      row.append(label, inp, val, actual);
+    } else if (typeof c === 'boolean') {
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!settings[p];
+      cb.onchange = () => applyCtl(track, p, cb.checked, label, actual);
+      row.append(label, cb, actual);
+    } else { continue; } // unrenderable shape (e.g. pointsOfInterest) — shown in the raw dump below
+    wrap.append(row);
+    any = true;
+  }
+  if (!any && attempt >= 6) {
+    const none = document.createElement('div');
+    none.className = 'ctl-none';
+    none.textContent = 'This camera exposes NO adjustable controls to the browser — only resolution/fps (flip still works above). That is a UVC/driver limit within the camera, not a bug. For exposure, use the vendor/driver app, dim the IR LEDs, or add an ND/IR filter.';
+    wrap.append(none);
+  }
+
+  // Raw capabilities + current settings — the definitive "what can this camera do, and its exact
+  // limits". Everything above is derived from this; anything not renderable as a control still shows here.
+  const dump = document.createElement('details'); dump.className = 'stat';
+  const sum = document.createElement('summary'); sum.textContent = '▸ raw getCapabilities() / getSettings()'; sum.style.cursor = 'pointer';
+  const body = document.createElement('div');
+  body.textContent = 'capabilities:\n' + JSON.stringify(caps, null, 1) + '\n\nsettings:\n' + JSON.stringify(settings, null, 1);
+  dump.append(sum, body);
+  wrap.append(dump);
+
+  card.append(wrap);
+}
+
+navigator.mediaDevices.addEventListener?.('devicechange', () => {
+  clearTimeout(_rescanTimer);
+  _rescanTimer = setTimeout(() => {
+    log('⚠️ devicechange (a camera was plugged / unplugged / moved) — re-enumerating…');
+    scanCameras({ grant: false }); // NO getUserMedia probe → cannot re-trigger a devicechange loop
+  }, 500);
+});
+log('Ready. Click "1 · Grant permission & list cameras" to begin.');
+</script>
+</body>
+</html>

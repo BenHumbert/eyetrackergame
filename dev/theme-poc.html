@@ -1,0 +1,718 @@
+<!doctype html>
+<!--
+  theme-poc.html — PROOF OF CONCEPT for themed exercise variants. Standalone, like
+  camera-spike.html: NOT part of the app, no imports from src/, no external assets
+  (everything is canvas-drawn), no dependencies.
+
+  Open via the local server:  http://localhost:8080/dev/theme-poc.html
+  The MOUSE stands in for the calibrated gaze point (in the app this would be the
+  GazeStabilizer output). "Auto-demo" simulates a child's imperfect gaze (lag+jitter).
+
+  The three themes and the engine each would skin (mechanics/scoring UNCHANGED):
+    1. Creature Catch  -> smoothPursuit engine + fourSquare-style dwell
+       (track the moving creature; a sustained fixation "throws the ball")
+    2. Carnival Toss   -> smoothPursuit/saccades (stare at the rail target -> beanbag)
+    3. Road Chase      -> smoothPursuit (the car's dodge path IS the pursuit path;
+       obstacles are the story reason the target swerves)
+
+  Integration sketch (NOT in this file): each menu entry gains an optional `theme`
+  key; engines keep producing (targetX,targetY,events) exactly as today; a theme is
+  just a draw(ctx, state) replacement for the plain dot/symbol renderer in
+  src/exercises/*.js + overlay.js. Scoring, difficulty, and the sample schema do
+  not change, so Optic Scores stay comparable across plain and themed runs.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EyeScore — themed game concepts (POC)</title>
+<style>
+  :root { --bg:#10122a; --panel:#1d2147; --accent:#7c5cff; --accent2:#4dd2ff; --good:#2fd27b; --warn:#ffb020; }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; }
+  body { background: var(--bg); color: #eef0ff; font-family: system-ui, sans-serif; overflow: hidden; }
+  canvas { position: fixed; inset: 0; display: block; }
+  header {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 10;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 10px 14px; background: rgba(16,18,42,0.82); backdrop-filter: blur(4px);
+  }
+  header h1 { font-size: 15px; font-weight: 700; margin-right: 8px; }
+  .tab, #auto {
+    border: 1px solid rgba(255,255,255,0.18); background: var(--panel); color: #eef0ff;
+    padding: 7px 14px; border-radius: 999px; cursor: pointer; font-weight: 600; font-size: 13px;
+  }
+  .tab.on { background: var(--accent); border-color: var(--accent); }
+  #auto.on { background: var(--good); border-color: var(--good); color: #04220f; }
+  #hud { margin-left: auto; font-weight: 700; font-size: 14px; color: var(--accent2); white-space: nowrap; }
+  footer {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 10; text-align: center;
+    padding: 8px 14px 10px; font-size: 12.5px; color: rgba(238,240,255,0.75);
+    background: linear-gradient(transparent, rgba(16,18,42,0.85));
+  }
+  footer b { color: #eef0ff; }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<header>
+  <h1>EyeScore · themed concepts</h1>
+  <button class="tab on" data-t="0">🐾 Creature Catch</button>
+  <button class="tab" data-t="1">🎪 Carnival Toss</button>
+  <button class="tab" data-t="2">🚗 Road Chase</button>
+  <button id="auto" class="on">▶ Auto-demo</button>
+  <span id="hud"></span>
+</header>
+<footer id="caption"></footer>
+<script>
+'use strict';
+// ---------------------------------------------------------------- plumbing --
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+const hudEl = document.getElementById('hud');
+const capEl = document.getElementById('caption');
+let W = 0, H = 0;
+function resize() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  canvas.style.width = W + 'px'; canvas.style.height = H + 'px'; // replaced elements ignore inset:0 for sizing
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = (arr) => arr[(Math.random() * arr.length) | 0];
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+const dist = (ax, ay, bx, by) => Math.hypot(ax - bx, ay - by);
+const TAU = Math.PI * 2;
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+// ------------------------------------------------------- gaze (mouse / sim) --
+// In the app this point is the calibrated GazeStabilizer output; here the mouse
+// stands in, and Auto-demo imitates a child's gaze: lagged EMA + tremor + the
+// occasional glance-away so the focus-ring decay is visible.
+const gaze = { x: innerWidth / 2, y: innerHeight / 2 };
+let autopilot = true;
+let glanceUntil = 0, glanceOff = { x: 0, y: 0 }, nextGlance = 3;
+const autoBtn = document.getElementById('auto');
+function setAuto(on) {
+  autopilot = on;
+  autoBtn.classList.toggle('on', on);
+  autoBtn.textContent = on ? '▶ Auto-demo' : '🖱 Mouse gaze';
+}
+autoBtn.addEventListener('click', () => setAuto(!autopilot));
+addEventListener('pointermove', (e) => {
+  if (e.target.closest && e.target.closest('header')) return;
+  if (autopilot) setAuto(false);
+  gaze.x = e.clientX; gaze.y = e.clientY;
+});
+function updateAutoGaze(dt, t, focus) {
+  if (!autopilot || !focus) return;
+  if (!Number.isFinite(focus.x) || !Number.isFinite(focus.y)) return; // never EMA-poison the gaze
+  if (t > nextGlance) { // brief glance-away every few seconds
+    glanceUntil = t + rand(0.25, 0.5);
+    glanceOff = { x: rand(-W * 0.25, W * 0.25), y: rand(-H * 0.2, H * 0.2) };
+    nextGlance = t + rand(3.5, 6.5);
+  }
+  const tx = focus.x + (t < glanceUntil ? glanceOff.x : 0);
+  const ty = focus.y + (t < glanceUntil ? glanceOff.y : 0);
+  const k = Math.min(1, dt * 7); // pursuit lag
+  gaze.x += (tx - gaze.x) * k;
+  gaze.y += (ty - gaze.y) * k;
+  gaze.x += Math.sin(t * 13.7) * 2.2 + Math.sin(t * 29.3) * 1.4; // tremor
+  gaze.y += Math.cos(t * 11.9) * 2.2 + Math.sin(t * 23.1) * 1.4;
+}
+const onTargetRadius = () => clamp(Math.min(W, H) * 0.085, 46, 92);
+
+function drawGazeDot() {
+  const g = ctx.createRadialGradient(gaze.x, gaze.y, 0, gaze.x, gaze.y, 22);
+  g.addColorStop(0, 'rgba(77,210,255,0.95)');
+  g.addColorStop(0.35, 'rgba(77,210,255,0.45)');
+  g.addColorStop(1, 'rgba(77,210,255,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(gaze.x, gaze.y, 22, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(gaze.x, gaze.y, 4, 0, TAU); ctx.fill();
+}
+
+function drawFocusRing(x, y, r, frac, color) {
+  if (frac <= 0) return;
+  ctx.save();
+  ctx.lineWidth = 6;
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.stroke();
+  ctx.strokeStyle = color;
+  ctx.beginPath(); ctx.arc(x, y, r, -Math.PI / 2, -Math.PI / 2 + TAU * clamp(frac, 0, 1)); ctx.stroke();
+  ctx.restore();
+}
+
+// ------------------------------------------------------------- particles ----
+const parts = [];
+function burst(x, y, color, n, kind) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, TAU), sp = rand(60, kind === 'confetti' ? 340 : 240);
+    parts.push({
+      x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - (kind === 'confetti' ? 120 : 40),
+      life: rand(0.5, 1.0), age: 0, size: rand(3, 7), rot: rand(0, TAU), vr: rand(-6, 6),
+      color: kind === 'confetti' ? pick(['#ff5d6c', '#ffb020', '#2fd27b', '#4dd2ff', '#7c5cff']) : color,
+      kind,
+    });
+  }
+}
+function updateParts(dt) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.age += dt;
+    if (p.age >= p.life) { parts.splice(i, 1); continue; }
+    p.vy += 420 * dt;
+    p.x += p.vx * dt; p.y += p.vy * dt; p.rot += p.vr * dt;
+  }
+}
+function drawParts() {
+  for (const p of parts) {
+    const a = 1 - p.age / p.life;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rot);
+    ctx.fillStyle = p.color;
+    if (p.kind === 'star') {
+      ctx.beginPath();
+      for (let i = 0; i < 5; i++) {
+        const o = -Math.PI / 2 + (i * TAU) / 5;
+        ctx.lineTo(Math.cos(o) * p.size * 1.9, Math.sin(o) * p.size * 1.9);
+        const inA = o + TAU / 10;
+        ctx.lineTo(Math.cos(inA) * p.size * 0.8, Math.sin(inA) * p.size * 0.8);
+      }
+      ctx.closePath(); ctx.fill();
+    } else {
+      ctx.fillRect(-p.size / 2, -p.size / 2, p.size, p.size * (p.kind === 'confetti' ? 0.6 : 1));
+    }
+    ctx.restore();
+  }
+}
+
+// popup texts ("+1", "DING!")
+const pops = [];
+function pop(x, y, text, color) { pops.push({ x, y, text, color, age: 0 }); }
+function updatePops(dt) { for (let i = pops.length - 1; i >= 0; i--) { pops[i].age += dt; if (pops[i].age > 1) pops.splice(i, 1); } }
+function drawPops() {
+  for (const p of pops) {
+    ctx.save();
+    ctx.globalAlpha = 1 - p.age;
+    ctx.fillStyle = p.color;
+    ctx.font = `bold ${26 + p.age * 10}px system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillText(p.text, p.x, p.y - p.age * 46);
+    ctx.restore();
+  }
+}
+
+// ============================================================================
+// THEME 1 — Creature Catch  (smoothPursuit skin: track the creature; a held
+// fixation on the moving creature completes the ring and throws the ball)
+// ============================================================================
+const PALETTES = [
+  { body: '#ffd166', belly: '#fff3d6', ear: '#ff9f43' },
+  { body: '#7ed6a5', belly: '#e2f7ec', ear: '#3aa876' },
+  { body: '#8ecbff', belly: '#e3f2ff', ear: '#4f8fd8' },
+  { body: '#f6a6d7', belly: '#ffe6f4', ear: '#d86bb0' },
+];
+function drawCreature(x, y, dir, t, s, pal) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(s, s);
+  const hop = Math.abs(Math.sin(t * 6)) * 5;
+  ctx.translate(0, -hop);
+  // tail
+  ctx.fillStyle = pal.ear;
+  ctx.beginPath(); ctx.arc(-dir * 26, 6, 8, 0, TAU); ctx.fill();
+  // feet
+  ctx.fillStyle = pal.ear;
+  for (const fx of [-10, 10]) {
+    ctx.beginPath();
+    ctx.ellipse(fx + Math.sin(t * 10 + fx) * 3, 22 + hop, 7, 5, 0, 0, TAU);
+    ctx.fill();
+  }
+  // ears
+  for (const ex of [-12, 12]) {
+    ctx.fillStyle = pal.ear;
+    ctx.beginPath(); ctx.ellipse(ex, -26, 7, 13, ex * 0.012, 0, TAU); ctx.fill();
+  }
+  // body
+  ctx.fillStyle = pal.body;
+  ctx.beginPath(); ctx.ellipse(0, 0, 26, 24, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = pal.belly;
+  ctx.beginPath(); ctx.ellipse(0, 8, 15, 12, 0, 0, TAU); ctx.fill();
+  // eyes (looking in the move direction; occasional blink)
+  const blink = Math.sin(t * 1.7) > 0.985;
+  for (const ex of [-9, 9]) {
+    if (blink) {
+      ctx.strokeStyle = '#333'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(ex - 4, -6); ctx.lineTo(ex + 4, -6); ctx.stroke();
+    } else {
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(ex, -6, 5.5, 0, TAU); ctx.fill();
+      ctx.fillStyle = '#222';
+      ctx.beginPath(); ctx.arc(ex + dir * 2, -6, 2.6, 0, TAU); ctx.fill();
+    }
+  }
+  // smile + cheeks
+  ctx.strokeStyle = '#7a4a1d'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(0, 2, 6, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+  ctx.fillStyle = 'rgba(255,120,120,0.5)';
+  for (const cx2 of [-15, 15]) { ctx.beginPath(); ctx.arc(cx2, 0, 3.5, 0, TAU); ctx.fill(); }
+  ctx.restore();
+}
+function drawBall(x, y, rot, r) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#e6404f';
+  ctx.beginPath(); ctx.arc(0, 0, r, Math.PI, TAU); ctx.fill();
+  ctx.fillStyle = '#23233c';
+  ctx.fillRect(-r, -r * 0.14, r * 2, r * 0.28);
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.26, 0, TAU); ctx.fill();
+  ctx.strokeStyle = '#23233c'; ctx.lineWidth = r * 0.12;
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.26, 0, TAU); ctx.stroke();
+  ctx.restore();
+}
+
+const creatureTheme = {
+  name: 'Creature Catch',
+  caption: '<b>Creature Catch</b> → skins the Smooth Pursuit engine (pursuitOnTrackPct / rmsTrackingError). Track the creature; holding your gaze on it fills the ring and throws the ball.',
+  reset() {
+    this.caught = 0; this.escaped = 0; this.ring = 0;
+    this.dwellS = 1.0;
+    this.ball = null; this.state = 'roam'; this.stateT = 0;
+    this.clouds = [rand(0, 1), rand(0, 1), rand(0, 1)].map((f, i) => ({ x: f * W, y: (0.08 + i * 0.07) * H, s: rand(0.7, 1.3) }));
+    this.spawn();
+  },
+  spawn() {
+    const fromLeft = Math.random() < 0.5;
+    this.c = {
+      dir: fromLeft ? 1 : -1,
+      x: fromLeft ? -60 : W + 60,
+      baseY: rand(H * 0.3, H * 0.68),
+      speed: rand(W * 0.10, W * 0.16), // ~ smoothPursuit "standard" pace
+      phase: rand(0, TAU),
+      pal: pick(PALETTES),
+    };
+    this.c.y = this.c.baseY; // focus() is read before the first update()
+    this.state = 'roam'; this.ring = 0; this.ball = null;
+  },
+  focus() { return this.c && this.state !== 'burst' ? { x: this.c.x, y: this.c.y } : null; },
+  update(dt, t) {
+    const c = this.c;
+    for (const cl of this.clouds) { cl.x += 8 * cl.s * dt; if (cl.x > W + 90) cl.x = -90; }
+    if (this.state === 'roam') {
+      c.x += c.dir * c.speed * dt;
+      c.y = c.baseY + Math.sin(t * 1.8 + c.phase) * H * 0.04;
+      if ((c.dir > 0 && c.x > W + 70) || (c.dir < 0 && c.x < -70)) { this.escaped++; this.spawn(); return; }
+      const on = dist(gaze.x, gaze.y, c.x, c.y) <= onTargetRadius();
+      this.ring = clamp(this.ring + (on ? dt / this.dwellS : -dt / (this.dwellS * 0.6)), 0, 1);
+      if (this.ring >= 1) {
+        const flight = 0.45;
+        const toX = clamp(c.x + c.dir * c.speed * flight, 60, W - 60); // lead the target
+        const toY = c.baseY + Math.sin((t + flight) * 1.8 + c.phase) * H * 0.04;
+        this.ball = { from: { x: W / 2, y: H + 30 }, to: { x: toX, y: toY }, t: 0, flight };
+        this.state = 'throw'; this.stateT = 0;
+      }
+    } else if (this.state === 'throw') {
+      c.x += c.dir * c.speed * dt;
+      c.y = c.baseY + Math.sin(t * 1.8 + c.phase) * H * 0.04;
+      this.ball.t += dt / this.ball.flight;
+      if (this.ball.t >= 1) {
+        c.x = this.ball.to.x; c.y = this.ball.to.y;
+        burst(c.x, c.y, '#fff', 10, 'puff');
+        this.state = 'catching'; this.stateT = 0;
+      }
+    } else if (this.state === 'catching') {
+      this.stateT += dt;
+      if (this.stateT > 0.25) { this.state = 'wobble'; this.stateT = 0; }
+    } else if (this.state === 'wobble') {
+      this.stateT += dt;
+      if (this.stateT > 1.0) {
+        this.caught++;
+        pop(c.x, c.y - 40, 'Caught! +1', '#2fd27b');
+        burst(c.x, c.y, '#ffd166', 14, 'star');
+        this.state = 'burst'; this.stateT = 0;
+      }
+    } else if (this.state === 'burst') {
+      this.stateT += dt;
+      if (this.stateT > 0.6) this.spawn();
+    }
+  },
+  draw(t) {
+    // meadow
+    const sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, '#7ec8ff'); sky.addColorStop(0.62, '#c9ecff'); sky.addColorStop(0.63, '#66bb5c'); sky.addColorStop(1, '#3d8f3f');
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#ffe28a';
+    ctx.beginPath(); ctx.arc(W * 0.85, H * 0.13, 34, 0, TAU); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    for (const cl of this.clouds) {
+      ctx.beginPath();
+      ctx.arc(cl.x, cl.y, 18 * cl.s, 0, TAU);
+      ctx.arc(cl.x + 20 * cl.s, cl.y + 4, 14 * cl.s, 0, TAU);
+      ctx.arc(cl.x - 20 * cl.s, cl.y + 5, 13 * cl.s, 0, TAU);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#2e7a33';
+    for (let i = 0; i < 5; i++) {
+      const bx = (i / 5 + 0.08) * W;
+      ctx.beginPath(); ctx.ellipse(bx, H * 0.66, 46, 18, 0, 0, TAU); ctx.fill();
+    }
+    const c = this.c;
+    if (this.state === 'roam' || this.state === 'throw') {
+      drawCreature(c.x, c.y, c.dir, t, 1, c.pal);
+      drawFocusRing(c.x, c.y, onTargetRadius(), this.ring, '#ffd166');
+    }
+    if (this.state === 'throw' && this.ball) {
+      const b = this.ball, bt = clamp(b.t, 0, 1);
+      const bx = lerp(b.from.x, b.to.x, bt);
+      const by = lerp(b.from.y, b.to.y, bt) - Math.sin(bt * Math.PI) * H * 0.28;
+      drawBall(bx, by, bt * 14, 13);
+    }
+    if (this.state === 'catching') {
+      drawCreature(c.x, c.y, c.dir, t, 1 - this.stateT / 0.25, c.pal);
+      drawBall(c.x, c.y, 0, 13 + this.stateT * 20);
+    }
+    if (this.state === 'wobble') {
+      const wob = Math.sin(this.stateT * 18) * Math.max(0, 1 - this.stateT) * 0.5;
+      drawBall(c.x, c.y + 6, wob, 15);
+    }
+  },
+  hud() { return `caught ${this.caught} · escaped ${this.escaped}`; },
+};
+
+// ============================================================================
+// THEME 2 — Carnival Toss  (stare at the moving rail target -> beanbag throw)
+// ============================================================================
+function drawDuck(t) {
+  // classic shooting-gallery duck on a stick, facing left/right by velocity
+  ctx.fillStyle = '#8a5a2b';
+  ctx.fillRect(-3, 18, 6, 26); // stick
+  ctx.fillStyle = '#ffd23e';
+  ctx.beginPath(); ctx.ellipse(0, 4, 24, 17, 0, 0, TAU); ctx.fill();      // body
+  ctx.beginPath(); ctx.arc(15, -14, 11, 0, TAU); ctx.fill();              // head
+  ctx.fillStyle = '#ff8c1a';
+  ctx.beginPath(); ctx.moveTo(24, -14); ctx.lineTo(36, -10); ctx.lineTo(24, -7); ctx.closePath(); ctx.fill(); // beak
+  ctx.fillStyle = '#e8b32a';
+  ctx.beginPath(); ctx.ellipse(-4, 4, 11, 7, -0.5, 0, TAU); ctx.fill();   // wing
+  ctx.fillStyle = '#222';
+  ctx.beginPath(); ctx.arc(17, -16, 2.2, 0, TAU); ctx.fill();             // eye
+  // target rings on the body
+  ctx.strokeStyle = '#e33'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(-2, 5, 8, 0, TAU); ctx.stroke();
+  ctx.strokeStyle = '#fff';
+  ctx.beginPath(); ctx.arc(-2, 5, 4, 0, TAU); ctx.stroke();
+}
+function drawBeanbag(x, y, rot) {
+  ctx.save();
+  ctx.translate(x, y); ctx.rotate(rot);
+  ctx.fillStyle = '#c0392b';
+  for (const [ox, oy] of [[-6, 3], [6, 3], [0, -5]]) {
+    ctx.beginPath(); ctx.arc(ox, oy, 9, 0, TAU); ctx.fill();
+  }
+  ctx.fillStyle = '#96281b';
+  ctx.beginPath(); ctx.arc(0, 1, 6, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+
+const carnivalTheme = {
+  name: 'Carnival Toss',
+  caption: '<b>Carnival Toss</b> → same stare-to-act mechanic on a shooting-gallery rail (pursuit at higher sweep speeds, or a saccade variant with pop-up targets). Stare at the duck to throw the beanbag.',
+  reset() {
+    this.score = 0; this.hits = 0; this.ring = 0; this.dwellS = 1.0;
+    this.level = 0; this.bag = null; this.state = 'ride'; this.stateT = 0;
+    this.newTarget();
+  },
+  newTarget() {
+    // Store FRACTIONS; railY/ampl are derived from the live W/H each update so a
+    // window resize mid-target can't strand the duck off-canvas or off the rail.
+    this.railYF = rand(0.44, 0.56);
+    this.railY = H * this.railYF; // focus() may be read before the first update()
+    this.amplF = rand(0.22, 0.34);
+    this.w = rand(0.55, 0.8) + this.level * 0.06; // rad/s of the sine sweep
+    this.phase = rand(0, TAU);
+    this.state = 'ride'; this.ring = 0; this.bag = null; this.tip = 0; this.popIn = 0;
+  },
+  duckX(t) { return W / 2 + Math.sin(this.phase + t * this.w) * this.amplF * W; },
+  duckV(t) { return Math.cos(this.phase + t * this.w) * this.amplF * W * this.w; },
+  // While tipped, the visible duck is frozen at hitX — the autopilot must stare
+  // there, not at the invisible phantom that keeps sweeping the rail.
+  focus() {
+    const x = this.state === 'tipped' ? this.hitX : this._fx;
+    return Number.isFinite(x) ? { x, y: this.railY - 6 } : null;
+  },
+  update(dt, t) {
+    this.railY = H * this.railYF; // live-derived (resize-safe)
+    this._fx = this.duckX(t);
+    this.popIn = clamp(this.popIn + dt * 3, 0, 1);
+    if (this.state === 'ride') {
+      const on = dist(gaze.x, gaze.y, this._fx, this.railY - 6) <= onTargetRadius();
+      this.ring = clamp(this.ring + (on ? dt / this.dwellS : -dt / (this.dwellS * 0.6)), 0, 1);
+      if (this.ring >= 1) {
+        const flight = 0.4;
+        const toX = clamp(this.duckX(t + flight), 60, W - 60); // lead the sweep
+        this.bag = { from: { x: W / 2, y: H - 20 }, toX, t: 0, flight };
+        this.state = 'throw'; this.stateT = 0;
+      }
+    } else if (this.state === 'throw') {
+      this.bag.t += dt / this.bag.flight;
+      if (this.bag.t >= 1) {
+        this.hits++; this.score += 100 * (1 + this.level * 0.5) | 0;
+        pop(this.bag.toX, this.railY - 60, 'DING! 🔔', '#ffb020');
+        burst(this.bag.toX, this.railY - 10, '#ffb020', 22, 'confetti');
+        this.hitX = this.bag.toX;
+        this.hitDir = this.duckV(t) >= 0 ? 1 : -1; // freeze facing — the fall must not mirror mid-tip
+        this.state = 'tipped'; this.stateT = 0;
+      }
+    } else if (this.state === 'tipped') {
+      this.stateT += dt;
+      this.tip = Math.min(1, this.stateT / 0.4);
+      if (this.stateT > 1.1) { this.level++; this.newTarget(); }
+    }
+  },
+  draw(t) {
+    // tent interior
+    const bg = ctx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, '#3d1230'); bg.addColorStop(1, '#1c0a2e');
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+    // striped canopy with scalloped edge
+    const stripeW = 64, canH = H * 0.16;
+    for (let x = -stripeW, i = 0; x < W + stripeW; x += stripeW, i++) {
+      ctx.fillStyle = i % 2 ? '#e8434f' : '#f7ecd7';
+      ctx.beginPath();
+      ctx.moveTo(x, 0); ctx.lineTo(x + stripeW, 0); ctx.lineTo(x + stripeW, canH);
+      ctx.arc(x + stripeW / 2, canH, stripeW / 2, 0, Math.PI);
+      ctx.closePath(); ctx.fill();
+    }
+    // bulb lights
+    for (let i = 0; i < 12; i++) {
+      const bx = ((i + 0.5) / 12) * W;
+      const onb = Math.sin(t * 4 + i * 1.1) > 0;
+      ctx.fillStyle = onb ? '#ffe28a' : 'rgba(255,226,138,0.25)';
+      ctx.beginPath(); ctx.arc(bx, canH + stripeW / 2 + 14, 5, 0, TAU); ctx.fill();
+    }
+    // rail
+    ctx.fillStyle = '#6b3f1d';
+    ctx.fillRect(0, this.railY + 40, W, 16);
+    ctx.fillStyle = '#523015';
+    ctx.fillRect(0, this.railY + 56, W, 6);
+    // counter at the bottom
+    ctx.fillStyle = '#7c4a22';
+    ctx.fillRect(0, H - 70, W, 70);
+    ctx.fillStyle = '#5e371a';
+    ctx.fillRect(0, H - 70, W, 10);
+
+    const dx = this.state === 'tipped' ? this.hitX : this._fx;
+    ctx.save();
+    ctx.translate(dx, this.railY);
+    const dir = this.state === 'tipped' ? this.hitDir : (this.duckV(t) >= 0 ? 1 : -1);
+    ctx.scale(dir * this.popIn, this.popIn);
+    if (this.state === 'tipped') ctx.rotate(dir * this.tip * Math.PI / 2 * 1.05);
+    drawDuck(t);
+    ctx.restore();
+    if (this.state === 'ride') drawFocusRing(this._fx, this.railY - 6, onTargetRadius(), this.ring, '#ffb020');
+    if (this.state === 'throw' && this.bag) {
+      const b = this.bag, bt = clamp(b.t, 0, 1);
+      const bx = lerp(b.from.x, b.toX, bt);
+      const by = lerp(b.from.y, this.railY - 6, bt) - Math.sin(bt * Math.PI) * H * 0.24;
+      drawBeanbag(bx, by, bt * 9);
+    }
+  },
+  hud() { return `score ${this.score} · hits ${this.hits}`; },
+};
+
+// ============================================================================
+// THEME 3 — Road Chase  (pure smooth pursuit: the car's dodge path IS the
+// pursuit path; obstacles are the story reason it swerves)
+// ============================================================================
+const roadTheme = {
+  name: 'Road Chase',
+  caption: '<b>Road Chase</b> → skins Smooth Pursuit directly: following the dodging car is the exercise; the on-target glow is pursuitOnTrackPct made visible.',
+  reset() {
+    this.obstacles = [];
+    this.dodged = 0;
+    this.onMs = 0; this.totalMs = 0;
+    this.spawnIn = 0.4;
+    this.dashOff = 0;
+    this.carX = W / 2; this.targetLane = 1;
+    this.trees = Array.from({ length: 8 }, (_, i) => ({ side: i % 2, y: (i / 8) * H, s: rand(0.8, 1.3) }));
+    this.puffT = 0;
+  },
+  roadW() { return Math.min(W * 0.52, 620); },
+  laneX(i) { return W / 2 + (i - 1) * this.roadW() / 3; },
+  carY() { return H * 0.64; },
+  focus() { return { x: this.carX, y: this.carY() }; },
+  update(dt, t) {
+    const speed = H * 0.42;
+    this.dashOff = (this.dashOff + speed * dt) % 56;
+    for (const tr of this.trees) { tr.y += speed * 0.8 * dt; if (tr.y > H + 40) { tr.y = -40; tr.s = rand(0.8, 1.3); } }
+    // spawn obstacle rows, always leaving >=1 free lane
+    this.spawnIn -= dt;
+    if (this.spawnIn <= 0) {
+      this.spawnIn = rand(1.2, 1.8);
+      const free = (Math.random() * 3) | 0;
+      const lanes = [0, 1, 2].filter((l) => l !== free && Math.random() < 0.75);
+      for (const l of (lanes.length ? lanes : [(free + 1) % 3])) {
+        this.obstacles.push({ lane: l, y: -50, kind: Math.random() < 0.6 ? 'cone' : 'barrel', counted: false });
+      }
+    }
+    for (let i = this.obstacles.length - 1; i >= 0; i--) {
+      const o = this.obstacles[i];
+      o.y += speed * dt;
+      if (!o.counted && o.y > this.carY()) { o.counted = true; if (o.lane !== this.targetLane) this.dodged++; }
+      if (o.y > H + 60) this.obstacles.splice(i, 1);
+    }
+    // pick a safe lane: nearest threat ahead in the current target lane -> move to the
+    // closest lane with no obstacle in the lookahead window
+    const lookA = this.carY() - H * 0.42, lookB = this.carY() + 20;
+    const blocked = (l) => this.obstacles.some((o) => o.lane === l && o.y > lookA && o.y < lookB);
+    if (blocked(this.targetLane)) {
+      const options = [0, 1, 2].filter((l) => !blocked(l))
+        .sort((a, b) => Math.abs(a - this.targetLane) - Math.abs(b - this.targetLane));
+      if (options.length) this.targetLane = options[0];
+    }
+    const tx = this.laneX(this.targetLane) + Math.sin(t * 1.3) * 6; // gentle sway
+    this.carX += (tx - this.carX) * Math.min(1, dt * 3.4);
+    // pursuit metric: time-on-target fraction (what pursuitOnTrackPct scores)
+    this.totalMs += dt;
+    const on = dist(gaze.x, gaze.y, this.carX, this.carY()) <= onTargetRadius();
+    this.on = on;
+    if (on) {
+      this.onMs += dt;
+      this.puffT -= dt;
+      if (this.puffT <= 0) { this.puffT = 0.09; burst(this.carX + rand(-8, 8), this.carY() + 46, 'rgba(120,200,255,0.8)', 1, 'puff'); }
+    }
+  },
+  draw(t) {
+    ctx.fillStyle = '#1e4d2b'; ctx.fillRect(0, 0, W, H); // grass
+    const rw = this.roadW();
+    // trees
+    for (const tr of this.trees) {
+      const tx = tr.side ? W / 2 + rw / 2 + (W - rw) / 4 : W / 2 - rw / 2 - (W - rw) / 4;
+      ctx.fillStyle = '#6b4a2b';
+      ctx.fillRect(tx - 4 * tr.s, tr.y, 8 * tr.s, 16 * tr.s);
+      ctx.fillStyle = '#2e7a33';
+      ctx.beginPath(); ctx.arc(tx, tr.y - 8 * tr.s, 18 * tr.s, 0, TAU); ctx.fill();
+    }
+    // road
+    ctx.fillStyle = '#33344a';
+    ctx.fillRect(W / 2 - rw / 2, 0, rw, H);
+    ctx.fillStyle = '#ffd23e';
+    ctx.fillRect(W / 2 - rw / 2 - 6, 0, 6, H);
+    ctx.fillRect(W / 2 + rw / 2, 0, 6, H);
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    for (const lx of [W / 2 - rw / 6, W / 2 + rw / 6]) {
+      for (let y = -56 + this.dashOff; y < H; y += 56) ctx.fillRect(lx - 3, y, 6, 30);
+    }
+    // obstacles
+    for (const o of this.obstacles) {
+      const ox = this.laneX(o.lane);
+      ctx.save();
+      ctx.translate(ox, o.y);
+      if (o.kind === 'cone') {
+        ctx.fillStyle = 'rgba(0,0,0,0.25)';
+        ctx.beginPath(); ctx.ellipse(0, 16, 20, 7, 0, 0, TAU); ctx.fill();
+        ctx.fillStyle = '#ff7f2a';
+        ctx.beginPath(); ctx.moveTo(0, -22); ctx.lineTo(15, 14); ctx.lineTo(-15, 14); ctx.closePath(); ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.fillRect(-9, -4, 18, 7);
+        ctx.fillStyle = '#e8681a'; ctx.fillRect(-20, 12, 40, 6);
+      } else {
+        ctx.fillStyle = 'rgba(0,0,0,0.25)';
+        ctx.beginPath(); ctx.ellipse(0, 18, 22, 7, 0, 0, TAU); ctx.fill();
+        ctx.fillStyle = '#b8452f';
+        roundRect(-18, -18, 36, 36, 7); ctx.fill();
+        ctx.fillStyle = '#8f3120';
+        ctx.fillRect(-18, -6, 36, 5); ctx.fillRect(-18, 6, 36, 5);
+      }
+      ctx.restore();
+    }
+    // car (+ glow when the gaze is on it)
+    const cx = this.carX, cy = this.carY();
+    if (this.on) {
+      const g = ctx.createRadialGradient(cx, cy, 10, cx, cy, 90);
+      g.addColorStop(0, 'rgba(77,210,255,0.35)'); g.addColorStop(1, 'rgba(77,210,255,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(cx, cy, 90, 0, TAU); ctx.fill();
+    }
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(clamp((this.laneX(this.targetLane) - cx) * 0.0022, -0.16, 0.16)); // lean into the swerve
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.beginPath(); ctx.ellipse(0, 6, 30, 46, 0, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#1a1a2a';
+    for (const [wx, wy] of [[-24, -26], [24, -26], [-24, 26], [24, 26]]) {
+      roundRect(wx - 5, wy - 10, 10, 20, 4); ctx.fill();
+    }
+    ctx.fillStyle = '#ff5d6c';
+    roundRect(-22, -42, 44, 84, 12); ctx.fill();
+    ctx.fillStyle = '#d4485a';
+    roundRect(-18, -14, 36, 40, 8); ctx.fill();     // roof
+    ctx.fillStyle = '#bfe6ff';
+    roundRect(-16, -26, 32, 12, 5); ctx.fill();     // windshield
+    roundRect(-16, 26, 32, 9, 4); ctx.fill();       // rear window
+    ctx.fillStyle = '#fff7c2';
+    ctx.fillRect(-16, -42, 10, 5); ctx.fillRect(6, -42, 10, 5); // headlights
+    ctx.restore();
+    drawFocusRing(cx, cy, onTargetRadius(), 1, this.on ? 'rgba(47,210,123,0.8)' : 'rgba(255,255,255,0.15)');
+  },
+  hud() {
+    const pct = this.totalMs > 0.5 ? Math.round((this.onMs / this.totalMs) * 100) : 0;
+    return `follow ${pct}% · dodged ${this.dodged}`;
+  },
+};
+
+// ---------------------------------------------------------------- main loop --
+const themes = [creatureTheme, carnivalTheme, roadTheme];
+let theme = themes[0];
+function selectTheme(i) {
+  theme = themes[i];
+  document.querySelectorAll('.tab').forEach((b, j) => b.classList.toggle('on', j === i));
+  capEl.innerHTML = theme.caption + ' · Mouse = your gaze (in the app: the calibrated gaze point).';
+  parts.length = 0; pops.length = 0;
+  theme.reset();
+}
+document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => selectTheme(+b.dataset.t)));
+
+let last = performance.now();
+let simT = 0;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  simT += dt;
+  updateAutoGaze(dt, simT, theme.focus());
+  theme.update(dt, simT);
+  updateParts(dt); updatePops(dt);
+  ctx.clearRect(0, 0, W, H);
+  theme.draw(simT);
+  drawParts(); drawPops();
+  drawGazeDot();
+  hudEl.textContent = theme.hud();
+  requestAnimationFrame(frame);
+}
+document.addEventListener('visibilitychange', () => { last = performance.now(); });
+selectTheme(0);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

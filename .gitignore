@@ -1,0 +1,11 @@
+# Local Claude Code permissions (machine-specific)
+.claude/settings.local.json
+
+# Vendored MediaPipe — each user generates + verifies this locally
+# (vendor-deps.ps1 downloads, hashes, Defender-scans, and writes checksums.json)
+vendor/
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,8 @@
+{
+  "name": "eyescore-games",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local webcam eye-tracking vision-therapy app. No build step — package.json only marks the ES modules as modules so the pure helpers can be unit-tested in Node (each test is standalone: node dev/<name>.test.mjs). The browser app ignores this file.",
+  "license": "MIT"
+}
