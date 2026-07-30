@@ -15,7 +15,7 @@ leaderboard.
 **Highlights**
 - **7 vision-therapy exercises** (smooth pursuit, saccades, 4-square, pencil pushups) scored 0–100 against fixed clinical anchors
 - **Personal gaze calibration** — 4×4 grid + head-freedom + head-rotation passes feeding a leave-one-out-tuned ridge model, validated in degrees
-- **Optional head-mounted IR mode** — per-eye pupil tracking on a modified [Pupil Labs](https://pupil-labs.com/)-style headset, with a **nystagmus tracker** (per-eye oscillation metrics, 3D replay, long-term trend log)
+- **Optional head-mounted IR mode** — per-eye pupil tracking with a **nystagmus tracker** (per-eye oscillation metrics, 3D replay, long-term trend log). ⚠️ Needs extra hardware: a 3D-printed dual-IR headset + 2 IR cameras + your RGB webcam — see the bill of materials below
 - **100% local & auditable** — no build step, one third-party dependency (hash-pinned + malware-scanned by the included vendoring scripts), fully-offline mode
 - **Standalone Node unit tests** for all the pure math — no framework, no dev dependencies
 
@@ -34,8 +34,10 @@ powershell -ExecutionPolicy Bypass -File .\serve.ps1
 Then open **http://localhost:8080** in **Chrome** or **Edge** and click *Allow*
 when asked for the camera.
 
-That's it. The first run downloads the ~4 MB face model once from Google's
-official CDN; after that everything is local. To make it **fully offline with
+That's it — **the default mode needs nothing but a regular webcam.** (The
+optional IR mode / nystagmus tracker needs a DIY headset — bill of materials in
+its section below.) The first run downloads the ~4 MB face model once from
+Google's official CDN; after that everything is local. To make it **fully offline with
 zero network calls**, run the vendoring step below.
 
 ---
@@ -128,13 +130,28 @@ eye-care professional" — never presented as a diagnosis, and bounded by what a
 ~30 fps webcam can actually see.
 
 ### Optional: head-mounted IR camera mode & Nystagmus tracker
-Besides the default RGB-webcam mode, the app supports an experimental head-mounted
-rig of per-eye IR cameras (Dashboard → 📷 IR cameras) with its own pupil-tracking
-pipeline. The rig itself is a **modified Pupil Labs headset design** re-cameraed
-with two inexpensive IR eye cameras, plus the regular RGB webcam for head pose;
-`dev/camera-spike.html` is the standalone tool for aiming and exposure-tuning the
-cameras. The IR pupil detector is a from-scratch JavaScript port of **Jason
-Orlosky's EyeTracker** algorithm (see Acknowledgments). IR mode unlocks the 🩺 **Nystagmus tracker**: a standalone session
+
+> **⚠️ Extra hardware required.** IR mode — and the 🩺 Nystagmus tracker, which
+> only runs in IR mode — does **not** work with a webcam alone. It needs **all
+> three at once**: the headset, **two** IR eye cameras, **and** your regular RGB
+> webcam (which stays on the monitor for head pose).
+>
+> **Bill of materials**
+>
+> | Part | Notes |
+> |---|---|
+> | **3D-printed dual-IR-camera headset** | a modified [Pupil Labs](https://pupil-labs.com/) frame design |
+> | **2× USB IR eye cameras** | inexpensive GC0308-based 320×240 modules (one per eye) |
+> | **2× USB cable extensions** | the camera leads are short |
+> | **Hot glue** | mounts the cameras to the frame |
+> | **RGB webcam** | the one you already have — head pose + blink detection |
+
+Besides the default RGB-webcam mode, the app supports this experimental
+head-mounted rig of per-eye IR cameras (Dashboard → 📷 IR cameras) with its own
+pupil-tracking pipeline; `dev/camera-spike.html` is the standalone tool for
+aiming and exposure-tuning the cameras once assembled. The IR pupil detector is a
+from-scratch JavaScript port of **Jason Orlosky's EyeTracker** algorithm (see
+Acknowledgments). IR mode unlocks the 🩺 **Nystagmus tracker**: a standalone session
 (fixation sprite at 5 gaze positions) that measures each eye's own oscillation —
 independent of screen-gaze calibration — and logs it over time, with a 3D replay
 and a trend view. Like everything here it is a screening/tracking aid to discuss
